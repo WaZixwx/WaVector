@@ -1,0 +1,41 @@
+name: CI
+
+# This repository uses the SHA-256 git object format, which the git client on
+# GitHub-hosted runners cannot fetch. Download the source archive over HTTP
+# instead of using actions/checkout.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pytest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download source archive
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          GH_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          curl -fsSL "https://codeload.github.com/${HEAD_REPO}/tar.gz/${GH_SHA}" -o source.tar.gz
+          tar xzf source.tar.gz --strip-components=1
+          rm source.tar.gz
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run tests
+        run: python -m pytest -q

@@ -1,0 +1,28 @@
+[
+  {
+    "query": "where is authentication middleware implemented",
+    "project": "demo",
+    "kind": "code",
+    "expect_paths": ["src/auth/middleware.py"],
+    "expect_symbols": ["verify_token"]
+  },
+  {
+    "query": "token expiration and refresh handling",
+    "project": "demo",
+    "kind": "code",
+    "expect_paths": ["src/auth/token.py"],
+    "expect_symbols": ["refresh_token"]
+  },
+  {
+    "query": "which module validates incoming webhooks",
+    "project": "demo",
+    "kind": "code",
+    "expect_paths": ["src/billing/webhook.py"]
+  },
+  {
+    "query": "why did we choose Argon2id over bcrypt",
+    "project": "demo",
+    "kind": "memory",
+    "expect_text": ["Argon2id"]
+  }
+]

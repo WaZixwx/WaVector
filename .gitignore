@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+data/*.db*
+data/*.lock
+data/daemon-status.json
+data/artifacts/

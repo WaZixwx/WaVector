@@ -1,0 +1,20 @@
+[Unit]
+Description=wavector multi-project code index daemon
+Documentation=file:/path/to/WaVector/README.md
+After=local-fs.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/WaVector
+Environment=WAVECTOR_DATA_DIR=/path/to/WaVector/data
+ExecStart=/path/to/WaVector/.venv/bin/wavector daemon run
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=wavector-indexer
+
+[Install]
+WantedBy=default.target

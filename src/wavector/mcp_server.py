@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
-from mcp.types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import Field
 
 from wavector import VectorTool
 from wavector.config import Config
@@ -443,13 +444,36 @@ async def memory_dossier_get(project: str) -> dict[str, Any]:
         return {"success": False, "error": str(exc)}
 
 
-@server.tool()
+@server.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
 async def memory_get_tail_context(
-    query: str,
-    project: str | None = None,
-    top_k_per_layer: int = 3,
+    query: Annotated[
+        str,
+        Field(description="Natural-language query embedded once and matched against all four memory layers; must not be empty."),
+    ],
+    project: Annotated[
+        str | None,
+        Field(description="Scopes C/P project memories to this project id; A/B global layers are always searched. Omit to skip project layers."),
+    ] = None,
+    top_k_per_layer: Annotated[
+        int,
+        Field(description="Maximum hits taken from each of layers A/B/C/P (clamped to 1-20, default 3); the block grows at most 4x this value."),
+    ] = 3,
 ) -> dict[str, Any]:
-    """Build a prompt-tail memory injection block that preserves the API prefix cache."""
+    """Build a ready-to-append prompt-tail block from layered-memory search hits, ordered so dynamic memory content stays after the stable API prefix and does not invalidate the LLM prefix cache.
+
+    Read-only and local: formats existing memories only; it never adds, updates or deletes anything and calls no external service beyond the configured local embedder. Repeated calls with the same inputs return the same block.
+
+    Use this when assembling a prompt whose prefix should stay cache-stable across turns. For raw ranked hits with similarity scores use memory_search; for coverage gaps, contradictions and stale entries use memory_recall; to fetch one memory by id use memory_get.
+
+    Returns `tail_context_injection` (the formatted text block) and `matched_counts` per layer.
+    """
     return await get_tool().memory.get_tail_context(
         query=query,
         project=project,

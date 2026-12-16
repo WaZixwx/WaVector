@@ -1,5 +1,10 @@
 name: Publish to PyPI
 
+# This repository uses the SHA-256 git object format, which the git client on
+# GitHub-hosted runners cannot fetch ("mismatched algorithms: client sha1;
+# server sha256"). Download the source archive over HTTP instead of checking
+# out with git.
+
 on:
   push:
     tags:
@@ -18,24 +23,29 @@ jobs:
       id-token: write # Trusted Publishing: OIDC token, no stored PyPI secret
       contents: read
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
-          fetch-depth: 0
+      - name: Download source archive
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+        run: |
+          curl -fsSL "https://codeload.github.com/${GH_REPO}/tar.gz/${GH_REF}" -o source.tar.gz
+          tar xzf source.tar.gz --strip-components=1
+          rm source.tar.gz
 
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Verify release tag matches package version
+      - name: Verify tag matches package version
         if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
           VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
-          if [ "$TAG" != "$VERSION" ]; then
-            echo "Release tag '$TAG' does not match pyproject version '$VERSION'" >&2
+          VERSION="${VERSION#v}"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "Tag '$TAG' does not match pyproject version '$VERSION'" >&2
             exit 1
           fi
 

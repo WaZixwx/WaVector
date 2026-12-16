@@ -1,11 +1,13 @@
 # WaVector
 
+<!-- mcp-name: io.github.WaZixwx/wavector -->
+
 **Your AI coding agent reads whole files and burns your context window. WaVector makes it search first, read second.**
 
 A local-first vector retrieval library and MCP server (Python SDK 2.x) — one engine, two corpora: layered memory and a multi-project semantic code index.
 
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![MCP SDK 2.x](https://img.shields.io/badge/MCP%20SDK-2.x-green.svg)](docs/MCP_TOOLS.md)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://github.com/WaZixwx/WaVector/blob/main/LICENSE)
+[![MCP SDK 2.x](https://img.shields.io/badge/MCP%20SDK-2.x-green.svg)](https://github.com/WaZixwx/WaVector/blob/main/docs/MCP_TOOLS.md)
 [![Local-first](https://img.shields.io/badge/local--first-no%20external%20service-important.svg)](#local-only-operations)
 
 ---
@@ -52,7 +54,7 @@ Everything below was actually run on real hardware, with the exact versions reco
 
 | Component | Verified on | Result |
 |---|---|---|
-| Embedding backend | Ollama on the Windows host + WSL2 mirrored networking (`127.0.0.1:11434`) | `bge-m3:latest` works — see [setup notes](docs/USAGE.md#5-verified-embedding-backend-wsl-mirrored-networking--ollama-on-windows) |
+| Embedding backend | Ollama on the Windows host + WSL2 mirrored networking (`127.0.0.1:11434`) | `bge-m3:latest` works — see [setup notes](https://github.com/WaZixwx/WaVector/blob/main/docs/USAGE.md#5-verified-embedding-backend-wsl-mirrored-networking--ollama-on-windows) |
 | Vision-language embedding | Windows Ollama **0.40.21**, model `embeddinggemma-2:740m` | Two different images produce different vectors; text→image and image→image both rank correctly |
 | VL embed API shape | Same setup | Ollama expects a map-shaped `input` (`[{"text": ..., "image": "<base64>"}]`). The top-level `images` array is **silently ignored** — which is why the earlier `RizwanMalik/qwen3-vl-embedding-2b` test failed. `memory_vl_probe` detects this automatically and a failing model is skipped in favor of caption search |
 
@@ -135,7 +137,21 @@ Everything stays inside `data/`; no external service is required unless you opt 
   ollama pull bge-m3:latest
   ```
 
-  The default backend expects Ollama at `127.0.0.1:11434`. See [Verified embedding backend](docs/USAGE.md#5-verified-embedding-backend-wsl-mirrored-networking--ollama-on-windows) for the WSL2 mirrored-networking setup.
+  The default backend expects Ollama at `127.0.0.1:11434`. See [Verified embedding backend](https://github.com/WaZixwx/WaVector/blob/main/docs/USAGE.md#5-verified-embedding-backend-wsl-mirrored-networking--ollama-on-windows) for the WSL2 mirrored-networking setup.
+
+### Install from PyPI
+
+```bash
+pip install wavector
+```
+
+With [`uv`](https://docs.astral.sh/uv/) you can skip the install step entirely and run the MCP server from an ephemeral environment:
+
+```bash
+uvx wavector-mcp
+```
+
+`wavector-mcp` is the stdio MCP entry point; `wavector` is the CLI. Both need the local Ollama embedding model described above.
 
 ### The fast path — let an agent do it
 
@@ -179,7 +195,20 @@ WaVector runs over stdio via the MCP Python SDK (v2.x). Add this entry to your c
 
 Only two fields matter: `command` must point at the `python` inside WaVector's `.venv`, and `args` is always `["-m", "wavector.mcp_server"]`. No environment variables are required for the default setup.
 
-The full 40-tool reference is in [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md), and configuration details are in [docs/USAGE.md](docs/USAGE.md).
+If you installed from PyPI (or have `uv`), point the client at the packaged MCP entry point instead — no clone or venv needed:
+
+```json
+{
+  "mcpServers": {
+    "wavector": {
+      "command": "uvx",
+      "args": ["wavector-mcp"]
+    }
+  }
+}
+```
+
+The full 40-tool reference is in [docs/MCP_TOOLS.md](https://github.com/WaZixwx/WaVector/blob/main/docs/MCP_TOOLS.md), and configuration details are in [docs/USAGE.md](https://github.com/WaZixwx/WaVector/blob/main/docs/USAGE.md).
 
 ### CLI
 
@@ -250,10 +279,10 @@ asyncio.run(main())
 
 ## Documentation
 
-- [Architecture](docs/ARCHITECTURE.md) — retrieval pipeline, storage layout, daemon design
-- [MCP tool reference](docs/MCP_TOOLS.md) — all 40 tools, arguments and return shapes
-- [Usage and configuration](docs/USAGE.md) — embedding backends, environment variables, agent-assisted setup
+- [Architecture](https://github.com/WaZixwx/WaVector/blob/main/docs/ARCHITECTURE.md) — retrieval pipeline, storage layout, daemon design
+- [MCP tool reference](https://github.com/WaZixwx/WaVector/blob/main/docs/MCP_TOOLS.md) — all 40 tools, arguments and return shapes
+- [Usage and configuration](https://github.com/WaZixwx/WaVector/blob/main/docs/USAGE.md) — embedding backends, environment variables, agent-assisted setup
 
 ## License
 
-Released under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**; see [LICENSE](LICENSE). Anyone offering the software over a network must comply with AGPLv3 source-disclosure obligations.
+Released under the **GNU Affero General Public License v3.0 (AGPL-3.0-only)**; see [LICENSE](https://github.com/WaZixwx/WaVector/blob/main/LICENSE). Anyone offering the software over a network must comply with AGPLv3 source-disclosure obligations.

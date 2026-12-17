@@ -40,6 +40,11 @@ All notable changes to WaVector are documented here. The format follows
   `error_type` and `hint` before retrying.
 - `src/wavector/errors.py` — the single source of truth for typed failures and
   the `{error, error_type, hint, cause}` contract.
+- **Releases publish to the MCP Registry by themselves.** A new
+  `.github/workflows/publish-mcp-registry.yml` job publishes `server.json`
+  through GitHub Actions OIDC when a `v*` tag is pushed — no stored secret, and
+  no five-minute registry token to refresh by hand. The release flow is
+  documented in [docs/RELEASING.md](docs/RELEASING.md).
 
 ### Compatibility
 

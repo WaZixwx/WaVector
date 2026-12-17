@@ -303,6 +303,7 @@ asyncio.run(main())
 - [Architecture](https://github.com/WaZixwx/WaVector/blob/main/docs/ARCHITECTURE.md) — retrieval pipeline, storage layout, daemon design
 - [MCP tool reference](https://github.com/WaZixwx/WaVector/blob/main/docs/MCP_TOOLS.md) — all 40 tools, arguments and return shapes
 - [Usage and configuration](https://github.com/WaZixwx/WaVector/blob/main/docs/USAGE.md) — embedding backends, environment variables, agent-assisted setup
+- [Releasing](https://github.com/WaZixwx/WaVector/blob/main/docs/RELEASING.md) — how one tag reaches PyPI, the MCP Registry and Glama
 
 ## License
 

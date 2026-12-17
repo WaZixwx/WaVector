@@ -1,0 +1,124 @@
+name: Publish to MCP Registry
+
+# Publishes server.json to the official MCP Registry
+# (https://registry.modelcontextprotocol.io) for the namespace
+# io.github.WaZixwx/*.
+#
+# Authentication is GitHub Actions OIDC: the registry exchanges the job's OIDC
+# token for a short-lived publish token, so this workflow stores no secret.
+# The job only proves that the tagged commit belongs to this repository.
+#
+# The pinned mcp-publisher release is verified with its Sigstore bundle before
+# it runs. Bump MCP_PUBLISHER_VERSION deliberately; do not point it at a moving
+# tag.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      skip_existing:
+        description: "Accept an identical active version (use when re-publishing a version that is already listed)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish server.json
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # required for OIDC authentication
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.33
+
+    steps:
+      # This repository uses the SHA-256 git object format, which the git client
+      # on GitHub-hosted runners cannot fetch. Download the source archive over
+      # HTTP instead of using actions/checkout.
+      - name: Download source archive
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+        run: |
+          curl -fsSL "https://codeload.github.com/${GH_REPO}/tar.gz/${GH_REF}" -o source.tar.gz
+          tar xzf source.tar.gz --strip-components=1
+          rm source.tar.gz
+
+      - name: Verify the tag matches server.json
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION=$(python3 -c "import json; print(json.load(open('server.json'))['version'])")
+          if [ "$TAG" != "$VERSION" ]; then
+            echo "Tag '$GITHUB_REF_NAME' does not match server.json version '$VERSION'" >&2
+            exit 1
+          fi
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      # The registry lists a package only once it is public on PyPI, so wait for
+      # the upload that the "Publish to PyPI" workflow performs from the same
+      # tag. The registry token is minted after this step, so the wait does not
+      # consume its lifetime.
+      - name: Wait for the PyPI version in server.json
+        timeout-minutes: 10
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request
+
+          server = json.load(open("server.json"))
+          for pkg in server.get("packages", []):
+              if pkg.get("registryType") != "pypi":
+                  continue
+              name, version = pkg["identifier"], pkg["version"]
+              url = f"https://pypi.org/pypi/{name}/{version}/json"
+              print("Checking", url, flush=True)
+              while True:
+                  try:
+                      with urllib.request.urlopen(url, timeout=15) as resp:
+                          meta = json.load(resp)
+                  except Exception as exc:
+                      print("  not on PyPI yet:", exc, flush=True)
+                      time.sleep(15)
+                      continue
+                  if meta["info"]["version"] == version:
+                      print("  found", name, version, flush=True)
+                      break
+                  time.sleep(15)
+          PY
+
+      - name: Authenticate to MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server to MCP Registry
+        env:
+          SKIP_EXISTING: ${{ inputs.skip_existing }}
+        run: |
+          if [ "${SKIP_EXISTING}" = "true" ]; then
+            ./mcp-publisher publish --skip-existing
+          else
+            ./mcp-publisher publish
+          fi

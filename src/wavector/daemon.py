@@ -25,6 +25,7 @@ from typing import Any
 
 from wavector import VectorTool
 from wavector.config import Config
+from wavector.errors import describe_failure, failure_message
 
 logger = logging.getLogger("wavector.daemon")
 
@@ -69,7 +70,7 @@ class IndexDaemon:
             except Exception as exc:  # one project must not stop the others
                 logger.exception("fast sweep failed for project %s", proj)
                 results[proj] = {"error": str(exc)}
-                self._last_error = f"{proj}: {exc}"
+                self._last_error = f"{proj}: {failure_message(describe_failure(exc))}"
         return results
 
     async def sweep_deep(self) -> dict[str, Any]:
@@ -80,7 +81,7 @@ class IndexDaemon:
             except Exception as exc:
                 logger.exception("deep sweep failed for project %s", proj)
                 results[proj] = {"error": str(exc)}
-                self._last_error = f"{proj}: {exc}"
+                self._last_error = f"{proj}: {failure_message(describe_failure(exc))}"
         try:
             results["__memory_bindings__"] = self.tool.memory.reconcile_bindings(
                 self.tool.code_index
@@ -88,7 +89,7 @@ class IndexDaemon:
         except Exception as exc:
             logger.exception("memory binding reconciliation failed")
             results["__memory_bindings__"] = {"error": str(exc)}
-            self._last_error = f"memory bindings: {exc}"
+            self._last_error = f"memory bindings: {failure_message(describe_failure(exc))}"
         return results
 
     async def governance(self) -> dict[str, Any]:
@@ -98,7 +99,7 @@ class IndexDaemon:
             )
         except Exception as exc:
             logger.exception("cache governance failed")
-            self._last_error = f"governance: {exc}"
+            self._last_error = f"governance: {failure_message(describe_failure(exc))}"
             return {"error": str(exc)}
 
     async def run_once(self) -> dict[str, Any]:

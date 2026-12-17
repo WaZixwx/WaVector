@@ -7,6 +7,7 @@
 ```text
 src/wavector/
 ├── config.py          # Config dataclass + WAVECTOR_* environment variables
+├── errors.py          # Typed failures + the structured {error, error_type, hint} contract
 ├── embeddings.py      # Embedder protocol + OllamaEmbedder (POST /api/embed, proxy bypass)
 ├── memory/
 │   ├── store.py       # MemoryStore: A/B/C/P CRUD, NumPy retrieval, feedback ranking, dossiers
@@ -27,10 +28,19 @@ src/wavector/
 ├── backup.py          # Single-file SQLite + artifact backup/restore
 ├── daemon.py          # Standalone index daemon (layered polling, no MCP/agent dependency)
 ├── mcp_server.py      # MCP stdio server (Python SDK 2.x, 40 tools, including unified search)
-└── cli.py             # Command-line entry point (daemon / verify / eval subcommands)
+└── cli.py             # Command-line entry point (doctor / daemon / verify / eval subcommands)
 ```
 
 Embeddings are computed externally: `OllamaEmbedder` posts to Ollama's `/api/embed`. The verified setup runs Ollama on the Windows host with WSL2 mirrored networking, see [Usage and Configuration](USAGE.md#5-verified-embedding-backend-wsl-mirrored-networking--ollama-on-windows).
+
+### 1.1 Failure handling
+
+The MCP SDK hides the text of an unexpected exception: the model sees `Error executing tool <name>` and nothing else, so a missing model, a wrong URL or an unreachable backend are indistinguishable from each other. `mcp_server.mcp_tool` closes that gap for every tool:
+
+- `errors.py` owns the contract. `describe_failure()` turns any exception into `{success, error, error_type, hint, cause}`; `failure_message()` renders the same payload as one actionable line.
+- Typed failures carry their own remedy. `ConfigurationError` names the missing `WAVECTOR_*` setting, `EmbeddingBackendError` names the endpoint, the model and the status code, and both keep the original exception as `__cause__`.
+- The guard returns the payload for tools that return a dict and raises an anticipated tool error for tools that return a list, whose schema cannot carry one.
+- Nothing is silently swallowed: the traceback goes to the MCP server log on stderr, and `wavector doctor` / `memory_health` report the embedding backend status that explains an empty store.
 
 ---
 

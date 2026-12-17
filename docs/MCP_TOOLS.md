@@ -7,6 +7,22 @@ Start command: `/path/to/WaVector/.venv/bin/python -m wavector.mcp_server`
 
 ## Overview and automatic reminder
 
+### Failure contract
+
+A failing tool never dies with a bare `Error executing tool <name>`. The MCP SDK hides the text of an *unexpected* exception, so every tool body runs behind a guard that turns a failure into an actionable one:
+
+| Tool return type | On failure |
+|---|---|
+| dict / object | returns `{"success": false, "error": "...", "error_type": "<ExceptionClass>", "hint": "<the concrete fix>", "cause": "<root cause>"}` |
+| list | raises an anticipated tool error (`isError: true`) whose message carries the same text |
+
+- `error` names what went wrong, including the endpoint and the model when the embedding backend is involved.
+- `error_type` is the exception class that actually failed (`EmbeddingBackendError`, `ConfigurationError`, `ValueError`, …).
+- `hint` is the fix, when one is known — for example *"Start the embedding backend (`ollama serve`) or set `WAVECTOR_OLLAMA_URL` …"*.
+- `cause` is the root cause when the failure was wrapped.
+
+The full traceback stays in the MCP server log on **stderr** (stdout carries the JSON-RPC channel only). `memory_health` additionally reports the embedding backend status, and `wavector doctor` does the same from a shell.
+
 ### `vector_list`
 
 Takes no arguments. Returns the full tool list (names, descriptions and parameters, generated dynamically from the MCP registry so it never drifts from the implementation), layer descriptions, the recommended workflow, key cautions, the usage rule and documentation paths. Call it first when unsure which tool to use.
@@ -172,6 +188,8 @@ Lightweight local governance: `claim(task_key, agent, namespace='default', ttl_s
 ### `memory_health`
 
 Diagnose memory-store health: total and per-layer counts, unattributed entries, stale entries, open annotations, low-strength entries and contradictions.
+
+It also reports the **embedding backend** under `embedder` (`configured`, `base_url`, `model`, `reachable`, `model_present`, `available_models`, `detail`, `hint`). An empty store with a healthy database almost always means the embedding backend is unreachable or does not serve the configured model — this block names which of the two it is.
 
 ### `memory_recall`
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from pathlib import Path
 
 from wavector import VectorTool
 from wavector.code_index.verify import verify_project
 from wavector.config import Config
 from wavector.daemon import IndexDaemon
+from wavector.errors import WavectorError, describe_failure
 from wavector.eval import load_tasks, run_eval
 from wavector.backup import backup, restore
 from wavector.mcp_server import main as run_mcp_server
@@ -24,6 +26,11 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("mcp", help="Run the MCP stdio server")
+
+    sub.add_parser(
+        "doctor",
+        help="Diagnose the local setup: paths, embedding backend, store state",
+    )
 
     p_idx = sub.add_parser("index", help="Build or update a project code index")
     p_idx.add_argument("root", type=Path, help="Project root directory")
@@ -114,6 +121,30 @@ def main(argv: list[str] | None = None) -> None:
     tool = VectorTool(Config())
     tool.init_all()
 
+    try:
+        _dispatch(args, tool)
+    except WavectorError as exc:
+        payload = describe_failure(exc)
+        print(
+            json.dumps({"success": False, **payload}, ensure_ascii=False, indent=2),
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
+
+
+def _dispatch(args: argparse.Namespace, tool: VectorTool) -> None:
+    """Run one CLI command."""
+    if args.cmd == "doctor":
+        report = {
+            "data_dir": str(tool.config.data_dir),
+            "memory_db": str(tool.config.memory_db_path),
+            "code_index_db": str(tool.config.code_index_db_path),
+            "embedder": asyncio.run(tool.embedder_status()),
+            "memory": tool.memory.memory_health(),
+            "code_index": tool.code_index.stats(),
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        return
     if args.cmd == "index":
         res = asyncio.run(
             tool.build_code_index(

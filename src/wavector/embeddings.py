@@ -5,12 +5,43 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from typing import Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, Sequence, runtime_checkable
 
 import httpx
 import numpy as np
 
+from wavector.errors import (
+    DEFAULT_EMBED_MODEL,
+    EMBED_MODEL_ENV,
+    EMBED_URL_ENV,
+    EmbeddingBackendError,
+    ConfigurationError,
+    embed_model_hint,
+    embed_url_hint,
+    missing_config_error,
+)
+
 logger = logging.getLogger(__name__)
+
+_MAX_BODY_CHARS = 300
+
+
+def _model_matches(configured: str, listed: str) -> bool:
+    """True when a listed model satisfies the configured model name.
+
+    ``bge-m3`` matches a listed ``bge-m3:latest``; two different tags of the
+    same base model do not match.
+    """
+    if configured == listed:
+        return True
+    c_base, _, c_tag = configured.partition(":")
+    l_base, _, l_tag = listed.partition(":")
+    if c_base != l_base:
+        return False
+    if c_tag and l_tag:
+        return c_tag == l_tag
+    return True
+
 
 
 @runtime_checkable
@@ -70,6 +101,103 @@ class OllamaEmbedder:
             )
         return self._client
 
+    def config_issue(self) -> ConfigurationError | None:
+        """Return the configuration failure that blocks embedding, if any.
+
+        An empty model or URL is a *configuration* problem, not a transport
+        problem: it is reported by name so the operator knows which setting to
+        fix instead of guessing from a stack trace.
+        """
+        if not self.model.strip():
+            return missing_config_error(
+                EMBED_MODEL_ENV, embed_model_hint(self.model or DEFAULT_EMBED_MODEL)
+            )
+        if not self.base_url.strip():
+            return missing_config_error(EMBED_URL_ENV, embed_url_hint())
+        return None
+
+    async def health(self) -> dict[str, Any]:
+        """Probe the embedding backend; never raises.
+
+        Reports whether the backend is reachable and whether it serves the
+        configured model, so an empty store can be explained without guessing.
+        """
+        status: dict[str, Any] = {
+            "configured": True,
+            "base_url": self.base_url,
+            "model": self.model,
+            "reachable": None,
+            "model_present": None,
+            "available_models": [],
+            "detail": "",
+            "hint": None,
+        }
+        issue = self.config_issue()
+        if issue is not None:
+            status.update({"configured": False, "detail": str(issue), "hint": issue.hint})
+            return status
+        try:
+            resp = await self._get_client().get(
+                f"{self.base_url}/api/tags", timeout=min(self.timeout, 5.0)
+            )
+        except Exception as exc:  # a probe must never fail the caller
+            status.update(
+                {
+                    "reachable": False,
+                    "detail": (
+                        f"embedding backend unreachable at {self.base_url}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                    "hint": (
+                        f"Start the embedding backend (`ollama serve`) or set {EMBED_URL_ENV} "
+                        f"to a reachable endpoint, and make sure model {self.model!r} is "
+                        "installed there."
+                    ),
+                }
+            )
+            return status
+        if resp.status_code != 200:
+            status.update(
+                {
+                    "reachable": False,
+                    "detail": (
+                        f"embedding backend at {self.base_url} answered HTTP "
+                        f"{resp.status_code}"
+                    ),
+                    "hint": (
+                        f"Check {EMBED_URL_ENV} and {EMBED_MODEL_ENV}; the endpoint answered "
+                        f"HTTP {resp.status_code} for /api/tags."
+                    ),
+                }
+            )
+            return status
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = {}
+        names = [
+            str(entry["name"])
+            for entry in (payload.get("models") or [])
+            if isinstance(entry, dict) and entry.get("name")
+        ]
+        status["reachable"] = True
+        status["available_models"] = names[:50]
+        status["model_present"] = any(_model_matches(self.model, n) for n in names)
+        if status["model_present"]:
+            status["detail"] = (
+                f"embedding backend at {self.base_url} serves model {self.model!r}"
+            )
+        else:
+            listed = ", ".join(names[:10]) or "none listed"
+            status["detail"] = (
+                f"embedding backend at {self.base_url} does not serve model {self.model!r}"
+            )
+            status["hint"] = (
+                f"Install it (`ollama pull {self.model}`) or set {EMBED_MODEL_ENV} to one "
+                f"of the installed models: {listed}"
+            )
+        return status
+
     async def aclose(self) -> None:
         """Close the pooled client on daemon shutdown."""
         if self._client is not None and not self._client.is_closed:
@@ -104,6 +232,35 @@ class OllamaEmbedder:
             "context length" in low or "too large" in low or "exceeds" in low
         )
 
+    def _http_hint(self, status_code: int) -> str:
+        """Turn an HTTP status into a concrete remediation hint."""
+        if status_code == 404:
+            return (
+                f"The backend at {self.base_url} does not serve model {self.model!r}. "
+                f"Install it (`ollama pull {self.model}`) or set {EMBED_MODEL_ENV} to a "
+                "model that is installed."
+            )
+        if status_code in (400, 422):
+            return (
+                "The backend rejected the request payload. Lower "
+                "WAVECTOR_MAX_EMBED_CHARS (a chunk may exceed the model context) or "
+                "check that the model accepts this input."
+            )
+        if status_code in (401, 403):
+            return (
+                "The backend rejected the credentials. Configure authentication for the "
+                "embedding endpoint."
+            )
+        if status_code >= 500:
+            return (
+                "The embedding backend failed while serving the request. Check its logs, "
+                "then retry."
+            )
+        return (
+            f"The backend answered HTTP {status_code}. Check {EMBED_URL_ENV} and "
+            f"{EMBED_MODEL_ENV}."
+        )
+
     async def _post_batch(self, batch: list[str]) -> list[np.ndarray]:
         """Embed a batch, splitting on context limits and retrying transients.
 
@@ -115,22 +272,46 @@ class OllamaEmbedder:
         for attempt in range(self._max_attempts):
             try:
                 resp = await client.post(f"{self.base_url}/api/embed", json=payload)
+            except httpx.ConnectError as exc:
+                # Nothing is listening on that port: retrying only adds latency to
+                # an error the caller can act on immediately.
+                raise EmbeddingBackendError(
+                    f"embedding backend unreachable at {self.base_url} "
+                    f"(model {self.model!r}): {type(exc).__name__}: {exc}",
+                    hint=(
+                        f"Start the embedding backend (`ollama serve`) or set {EMBED_URL_ENV} "
+                        f"to a reachable endpoint, and make sure model {self.model!r} is "
+                        f"installed there (`ollama pull {self.model}`)."
+                    ),
+                ) from exc
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 if attempt + 1 < self._max_attempts:
                     await asyncio.sleep(self._backoff(attempt))
                     continue
-                raise RuntimeError(
-                    f"Ollama embed transport error after {self._max_attempts} attempts: {exc}"
+                raise EmbeddingBackendError(
+                    f"embedding backend unreachable at {self.base_url} "
+                    f"(model {self.model!r}) after {self._max_attempts} attempts: "
+                    f"{type(exc).__name__}: {exc}",
+                    hint=(
+                        f"Start the embedding backend (`ollama serve`) or set {EMBED_URL_ENV} "
+                        f"to a reachable endpoint, and make sure model {self.model!r} is "
+                        f"installed there (`ollama pull {self.model}`)."
+                    ),
                 ) from exc
 
             if resp.status_code == 200:
                 data = resp.json()
                 raw_vecs = data.get("embeddings")
                 if not isinstance(raw_vecs, list) or len(raw_vecs) != len(batch):
-                    raise ValueError(
-                        f"Ollama /api/embed returned unexpected embeddings count: "
-                        f"expected {len(batch)}, got "
-                        f"{len(raw_vecs) if isinstance(raw_vecs, list) else type(raw_vecs)}"
+                    raise EmbeddingBackendError(
+                        f"embedding backend at {self.base_url} returned "
+                        f"{len(raw_vecs) if isinstance(raw_vecs, list) else type(raw_vecs)} "
+                        f"embeddings for {len(batch)} inputs (model {self.model!r})",
+                        hint=(
+                            "The backend and this client disagree on the /api/embed "
+                            "response shape. Check that the endpoint speaks Ollama's "
+                            "/api/embed contract."
+                        ),
                     )
                 return [
                     normalize_vector(np.array(v, dtype=np.float32)) for v in raw_vecs
@@ -157,13 +338,25 @@ class OllamaEmbedder:
                     await asyncio.sleep(self._backoff(attempt))
                     continue
 
-            raise RuntimeError(
-                f"Ollama embed request failed ({resp.status_code}): {resp.text}"
+            raise EmbeddingBackendError(
+                f"embedding request to {self.base_url}/api/embed failed with HTTP "
+                f"{resp.status_code} (model {self.model!r}): "
+                f"{resp.text[:_MAX_BODY_CHARS]}",
+                hint=self._http_hint(resp.status_code),
             )
-        raise RuntimeError("Ollama embed retries exhausted")  # unreachable
+        raise EmbeddingBackendError(  # unreachable
+            f"embedding retries exhausted at {self.base_url} (model {self.model!r})",
+            hint=(
+                f"The embedding backend kept failing. Check that it is healthy and that "
+                f"model {self.model!r} is installed."
+            ),
+        )
 
     async def embed(self, texts: Sequence[str]) -> list[np.ndarray]:
         """Batch-embed texts via Ollama /api/embed (cached client, proxy bypassed)."""
+        issue = self.config_issue()
+        if issue is not None:
+            raise issue
         if not texts:
             return []
         cleaned = self._prepare_texts(texts)

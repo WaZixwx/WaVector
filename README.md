@@ -112,6 +112,24 @@ When multiple agents (CodeBuddy / Antigravity / minimax code) share one vector s
 
 `wavector verify [--fix]` compares database chunks with a fresh chunk of each file and reports ghosts, missing files, hash drift and line drift as JSON; `--fix` repairs drift through the existing sync logic.
 
+### 🔧 Actionable failures
+
+A failing tool never answers with a bare `Error executing tool <name>`. Every failure carries what went wrong, which exception it was and what to do about it:
+
+```json
+{
+  "success": false,
+  "error": "embedding backend unreachable at http://127.0.0.1:11434 (model 'bge-m3:latest'): ConnectError: All connection attempts failed",
+  "error_type": "EmbeddingBackendError",
+  "hint": "Start the embedding backend (`ollama serve`) or set WAVECTOR_OLLAMA_URL to a reachable endpoint, and make sure model 'bge-m3:latest' is installed there (`ollama pull bge-m3:latest`).",
+  "cause": "ConnectError: All connection attempts failed"
+}
+```
+
+- A missing setting is named, not guessed: `WAVECTOR_EMBED_MODEL is not configured`.
+- The traceback stays in the MCP server log on stderr; stdout carries the JSON-RPC channel only.
+- `wavector doctor` (or `memory_health`) reports whether the embedding backend is reachable and whether it serves the configured model — the usual reason for an empty store.
+
 ### 🔒 Local-only operations
 
 Everything stays inside `data/`; no external service is required unless you opt into a chat model.
@@ -213,6 +231,9 @@ The full 40-tool reference is in [docs/MCP_TOOLS.md](https://github.com/WaZixwx/
 ### CLI
 
 ```bash
+# Diagnose the local setup: paths, embedding backend, store state
+wavector doctor
+
 # Index a project (incremental by default; --full rebuilds)
 wavector index /path/to/project --project MyProject
 

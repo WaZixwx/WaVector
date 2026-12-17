@@ -14,6 +14,8 @@ from typing import Any
 import httpx
 import numpy as np
 
+from wavector.errors import EmbeddingBackendError
+
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
 
@@ -69,7 +71,19 @@ class VLEmbeddings:
         resp = await self._get_client().post(
             self.base_url + "/api/embed", json=payload
         )
-        resp.raise_for_status()
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise EmbeddingBackendError(
+                f"VL embed request to {self.base_url}/api/embed failed with HTTP "
+                f"{exc.response.status_code} (model {self.model!r}): "
+                f"{exc.response.text[:300]}",
+                hint=(
+                    f"Check that the VL model {self.model!r} is installed at {self.base_url} "
+                    "(`ollama pull <model>`) and that the endpoint speaks Ollama's "
+                    "/api/embed contract."
+                ),
+            ) from exc
         data = resp.json()
         vectors = data.get("embeddings") or []
         if not vectors:

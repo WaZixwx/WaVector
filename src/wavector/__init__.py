@@ -63,6 +63,41 @@ class VectorTool:
         if self.vl is not None:
             await self.vl.aclose()
 
+    async def embedder_status(self) -> dict[str, Any]:
+        """Report whether the text embedding path is configured and reachable.
+
+        The answer is what explains an empty store: a missing setting, an
+        unreachable backend, or a model the backend does not serve. It never
+        raises - a broken backend must not break the diagnostic itself.
+        """
+        probe = getattr(self.embedder, "health", None)
+        if probe is None:
+            return {
+                "configured": True,
+                "base_url": self.config.ollama_base_url,
+                "model": self.config.embedding_model,
+                "reachable": None,
+                "model_present": None,
+                "available_models": [],
+                "detail": "custom embedder: the embedding backend cannot be probed",
+                "hint": None,
+            }
+        try:
+            status = await probe()
+        except Exception as exc:  # a probe must never fail the caller
+            return {
+                "configured": True,
+                "base_url": self.config.ollama_base_url,
+                "model": self.config.embedding_model,
+                "reachable": None,
+                "model_present": None,
+                "available_models": [],
+                "detail": f"embedding health probe failed: {type(exc).__name__}: {exc}",
+                "hint": None,
+            }
+        status.setdefault("configured", True)
+        return status
+
     async def unified_search(
         self,
         query: str,

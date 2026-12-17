@@ -9,8 +9,8 @@ Every setting can be overridden through environment variables; the defaults work
 | `WAVECTOR_DATA_DIR` | `<repo>/data` | SQLite data directory |
 | `WAVECTOR_MEMORY_DB` | `<data_dir>/memory.db` | Layered memory database path |
 | `WAVECTOR_CODE_INDEX_DB` | `<data_dir>/code_index.db` | Code index database path |
-| `WAVECTOR_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama endpoint, connected directly with proxy bypass by default |
-| `WAVECTOR_EMBED_MODEL` | `bge-m3:latest` | Embedding model |
+| `WAVECTOR_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama endpoint, connected directly with proxy bypass by default. Set it to an empty value to disable the text embedding path explicitly — the tools then report `WAVECTOR_OLLAMA_URL is not configured` instead of failing at the transport layer |
+| `WAVECTOR_EMBED_MODEL` | `bge-m3:latest` | Embedding model. An empty value is reported as `WAVECTOR_EMBED_MODEL is not configured` (a named, actionable error), never as an opaque transport failure |
 | `WAVECTOR_EMBED_BATCH_SIZE` | `32` | Texts per `/api/embed` batch |
 | `WAVECTOR_MAX_EMBED_CHARS` | `1800` | Maximum characters per chunk; on HTTP 413 the batch is split and shortened automatically |
 | `WAVECTOR_DAEMON_INTERVAL_SEC` | `5` | L1 fast-sweep interval (`mtime` / `ctime` / `size`) |
@@ -186,7 +186,32 @@ The report contains Recall@K, MRR, average latency and approximate token cost �
 
 ---
 
-## 7. Portability and local extensions
+## 7. Troubleshooting: what to run when something fails
+
+Every tool failure names its cause and its fix, and the same diagnosis is available from a shell.
+
+```bash
+# Paths, embedding backend, store state - the first thing to run
+wavector doctor
+```
+
+`wavector doctor` prints the data directory, the embedding backend status (`configured`, `reachable`, `model_present`, `available_models`, `detail`, `hint`) and the state of both stores. The same block is returned by the MCP tool `memory_health` under `embedder`.
+
+Typical findings:
+
+| Symptom | Meaning | Fix |
+|---|---|---|
+| `WAVECTOR_EMBED_MODEL is not configured` | the setting is empty | set it to a model the backend serves (default `bge-m3:latest`) |
+| `WAVECTOR_OLLAMA_URL is not configured` | the endpoint is empty | set it to a reachable base URL (default `http://127.0.0.1:11434`) |
+| `embedding backend unreachable at <url>` | nothing is listening | start the backend (`ollama serve`) or point the URL at a running one |
+| `does not serve model '<model>'` | the backend runs, but not with that model | `ollama pull <model>` or set `WAVECTOR_EMBED_MODEL` to an installed model |
+| store is empty while the database is healthy | nothing was ever embedded | the backend was unreachable or unconfigured during the writes; fix it, then re-index |
+
+MCP clients show the traceback of an unexpected failure in the server log (stderr). `wavector daemon status` keeps the last failure, with its hint, in `daemon-status.json`.
+
+---
+
+## 8. Portability and local extensions
 
 Everything stays inside `data/` — one directory holds both SQLite databases and `artifacts/`.
 

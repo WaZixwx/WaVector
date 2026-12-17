@@ -6,6 +6,15 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from wavector.errors import (
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_EMBED_URL,
+    EMBED_MODEL_ENV,
+    EMBED_URL_ENV,
+    embed_model_hint,
+    embed_url_hint,
+)
+
 _DEFAULT_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -25,13 +34,13 @@ class Config:
     code_index_db_path: Path | None = None
     ollama_base_url: str = field(
         default_factory=lambda: os.environ.get(
-            "WAVECTOR_OLLAMA_URL", "http://127.0.0.1:11434"
-        ).rstrip("/")
+            EMBED_URL_ENV, DEFAULT_EMBED_URL
+        ).strip().rstrip("/")
     )
     embedding_model: str = field(
         default_factory=lambda: os.environ.get(
-            "WAVECTOR_EMBED_MODEL", "bge-m3:latest"
-        )
+            EMBED_MODEL_ENV, DEFAULT_EMBED_MODEL
+        ).strip()
     )
     embed_batch_size: int = field(
         default_factory=lambda: max(
@@ -128,3 +137,16 @@ class Config:
         assert self.code_index_db_path is not None
         self.memory_db_path.parent.mkdir(parents=True, exist_ok=True)
         self.code_index_db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def embedding_issue(self) -> tuple[str, str] | None:
+        """Return ``(error, hint)`` when the text embedding path cannot work.
+
+        An empty setting is treated as "not configured" instead of being sent
+        to the backend, so the caller gets a named, actionable error rather
+        than an opaque transport failure.
+        """
+        if not self.embedding_model:
+            return (f"{EMBED_MODEL_ENV} is not configured", embed_model_hint())
+        if not self.ollama_base_url:
+            return (f"{EMBED_URL_ENV} is not configured", embed_url_hint())
+        return None

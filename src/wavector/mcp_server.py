@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+import functools
+import logging
+import sys
+from typing import Annotated, Any, Awaitable, Callable, get_origin, get_type_hints
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
@@ -10,10 +13,45 @@ from pydantic import Field
 
 from wavector import VectorTool
 from wavector.config import Config
+from wavector.errors import (
+    ConfigurationError,
+    describe_failure,
+    failure_message,
+    missing_config_payload,
+)
 from wavector.eval import load_tasks, run_eval
 from wavector.extract import OllamaChat, extract_and_store
 from wavector.ingest import ingest_file
 from wavector.usage_rule import REMINDER_MARKER, TOOL_USAGE_RULE
+
+try:  # mcp >= 2.3 reports an anticipated failure with its own text
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError:  # pragma: no cover - older SDK releases
+    class ToolError(RuntimeError):  # type: ignore[no-redef]
+        """Fallback for SDK releases without the anticipated-failure type."""
+
+
+logger = logging.getLogger(__name__)
+
+
+def _configure_error_logging() -> None:
+    """Send failure traces to stderr; stdout carries the JSON-RPC channel."""
+    log = logging.getLogger("wavector")
+    if not any(getattr(h, "_wavector_handler", False) for h in log.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        )
+        handler._wavector_handler = True  # type: ignore[attr-defined]
+        log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+    # Request logs would drown the failure traces this handler exists for.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+_configure_error_logging()
 
 
 class TailReminderMiddleware:
@@ -73,7 +111,68 @@ def get_tool() -> VectorTool:
     return _tool
 
 
-@server.tool()
+def _returns_sequence(fn: Callable[..., Any]) -> bool:
+    """True when a tool's declared return type is a list.
+
+    List-returning tools cannot carry a structured error payload without
+    breaking their schema, so their failures are raised as anticipated tool
+    errors instead.
+    """
+    try:
+        origin = get_origin(get_type_hints(fn).get("return"))
+    except Exception:
+        origin = None
+    if origin is not None:
+        return origin in (list, tuple, set)
+    raw = fn.__annotations__.get("return")
+    return isinstance(raw, str) and raw.strip().startswith(("list", "Sequence", "tuple"))
+
+
+def _tool_guard(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    """Give a tool one failure contract.
+
+    The MCP SDK hides the text of an *unexpected* exception: a crash reaches
+    the model as a bare "Error executing tool <name>" with no cause, no type
+    and no way forward. This wrapper turns every failure into an actionable
+    one - a structured payload for tools that return a dict, an anticipated
+    tool error for tools that return a list - and always leaves a trace in the
+    server log.
+    """
+    sequence = _returns_sequence(fn)
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            payload = describe_failure(exc)
+            if isinstance(exc, (ValueError, ConfigurationError)):
+                logger.info("tool %s failed: %s", fn.__name__, payload["error"])
+            elif getattr(exc, "hint", ""):
+                logger.warning("tool %s failed: %s", fn.__name__, payload["error"])
+            else:
+                logger.exception("tool %s failed: %s", fn.__name__, payload["error"])
+            if sequence:
+                raise ToolError(failure_message(payload)) from exc
+            return payload
+
+    return wrapper
+
+
+def mcp_tool(
+    **kwargs: Any,
+) -> Callable[[Callable[..., Awaitable[Any]]], Callable[..., Awaitable[Any]]]:
+    """Register an MCP tool with the shared failure contract."""
+
+    def decorator(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        return server.tool(**kwargs)(_tool_guard(fn))
+
+    return decorator
+
+
+@mcp_tool()
 async def vector_list() -> dict[str, Any]:
     """Usage overview: tool list, layer descriptions, workflow and cautions.
 
@@ -117,7 +216,27 @@ async def vector_list() -> dict[str, Any]:
             "Configure project-specific synonyms in .wamemory.json at the project root",
             "Resolved annotations no longer appear in search results by default",
             "Every tool output ends with an auto-appended usage rule (middleware, idempotent, cache-safe)",
+            "On a failure read error_type and hint first: the fix is usually a setting or a missing model, not a different query",
         ],
+        "error_contract": {
+            "shape": {
+                "success": False,
+                "error": "<what went wrong>",
+                "error_type": "<exception class>",
+                "hint": "<the concrete fix, when one is known>",
+            },
+            "note": (
+                "A failing tool never dies with a bare 'Error executing tool <name>': it "
+                "returns this payload (or raises an anticipated tool error carrying the "
+                "same text for list-returning tools). The full traceback stays in the "
+                "server log on stderr."
+            ),
+        },
+        "embedding_status": (
+            "memory_health reports the embedding backend (configured / reachable / model "
+            "present); an empty store with a healthy database usually means the backend "
+            "is unreachable or the model is not installed."
+        ),
         "reminder": TOOL_USAGE_RULE.strip(),
         "docs": [
             "docs/MCP_TOOLS.md",
@@ -127,7 +246,7 @@ async def vector_list() -> dict[str, Any]:
     }
 
 
-@server.tool()
+@mcp_tool()
 async def search(
     query: str,
     scope: str = "both",
@@ -168,20 +287,17 @@ async def search(
         auto_sync: whether to synchronize disk state before code search.
         context_lines: lines of context re-read around code hits.
     """
-    try:
-        return await get_tool().unified_search(
-            query=query, scope=scope, project=project, layer=layer,
-            tags=tags, metadata=metadata, as_of=as_of, branch=branch,
-            kind=kind, author=author, include_resolved=include_resolved,
-            namespace=namespace,
-            path_filter=path_filter, language=language, top_k=top_k,
-            min_similarity=min_similarity, auto_sync=auto_sync, context_lines=context_lines,
-        )
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return await get_tool().unified_search(
+        query=query, scope=scope, project=project, layer=layer,
+        tags=tags, metadata=metadata, as_of=as_of, branch=branch,
+        kind=kind, author=author, include_resolved=include_resolved,
+        namespace=namespace,
+        path_filter=path_filter, language=language, top_k=top_k,
+        min_similarity=min_similarity, auto_sync=auto_sync, context_lines=context_lines,
+    )
 
 
-@server.tool()
+@mcp_tool()
 async def memory_search(
     query: str,
     layer: str | list[str] | None = None,
@@ -205,7 +321,7 @@ async def memory_search(
     )
 
 
-@server.tool()
+@mcp_tool()
 async def memory_add(
     layer: str,
     title: str,
@@ -231,20 +347,17 @@ async def memory_add(
     Binding fields link the memory to a code chunk so the daemon can flag it
     for review when that chunk changes.
     """
-    try:
-        return await get_tool().memory.add(
-            layer=layer, title=title, content=content, author=author,
-            project=project, tags=tags, metadata=metadata, source=source,
-            kind=kind, target=target, valid_from=valid_from, valid_to=valid_to, branch=branch,
-            binding_project=binding_project, binding_path=binding_path,
-            binding_symbol=binding_symbol, binding_hash=binding_hash,
-            namespace=namespace,
-        )
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return await get_tool().memory.add(
+        layer=layer, title=title, content=content, author=author,
+        project=project, tags=tags, metadata=metadata, source=source,
+        kind=kind, target=target, valid_from=valid_from, valid_to=valid_to, branch=branch,
+        binding_project=binding_project, binding_path=binding_path,
+        binding_symbol=binding_symbol, binding_hash=binding_hash,
+        namespace=namespace,
+    )
 
 
-@server.tool()
+@mcp_tool()
 async def annotation_add(
     target: str,
     body: str,
@@ -258,40 +371,31 @@ async def annotation_add(
     )
 
 
-@server.tool()
+@mcp_tool()
 async def annotation_resolve(annotation_id: int, author: str, delete: bool = True) -> dict[str, Any]:
     """Mark an annotation resolved: deleted by default, or marked resolved for audit."""
-    try:
-        return get_tool().memory.resolve_annotation(annotation_id, author, delete)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return get_tool().memory.resolve_annotation(annotation_id, author, delete)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_feedback(memory_id: int, outcome: str, author: str | None = None, note: str | None = None) -> dict[str, Any]:
     """Record feedback and adjust strength: adopted raises rank, misleading lowers it, ignored only logs."""
-    try:
-        return get_tool().memory.feedback_record(memory_id, outcome, author, note)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return get_tool().memory.feedback_record(memory_id, outcome, author, note)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_link(src: int, dst: int, relation: str) -> dict[str, Any]:
     """Create a memory edge with relation related / contradicts / derives."""
-    try:
-        return get_tool().memory.add_link(src, dst, relation)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return get_tool().memory.add_link(src, dst, relation)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_links(memory_id: int) -> list[dict[str, Any]]:
     """List all edges attached to a memory."""
     return get_tool().memory.get_links(memory_id)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_claim(
     task_key: str,
     agent: str,
@@ -302,19 +406,19 @@ async def memory_claim(
     return get_tool().memory.claim(task_key, agent, namespace, ttl_sec)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_release(task_key: str, agent: str) -> dict[str, Any]:
     """Release a claim; only the claiming agent may release it."""
     return get_tool().memory.release(task_key, agent)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_audit(memory_id: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
     """Return recent local audit entries for changes to memories."""
     return get_tool().memory.audit_log(memory_id, limit)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_bind(
     memory_id: int,
     project: str | None,
@@ -323,13 +427,10 @@ async def memory_bind(
     chunk_hash: str | None = None,
 ) -> dict[str, Any]:
     """Bind a memory to a code chunk; drift flags it for review on the next deep sweep."""
-    try:
-        return get_tool().memory.bind(memory_id, project, path, symbol, chunk_hash)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return get_tool().memory.bind(memory_id, project, path, symbol, chunk_hash)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_review(reconcile: bool = True, project: str | None = None) -> dict[str, Any]:
     """Reconcile memory bindings against the code index and return the review queue."""
     report = get_tool().memory.reconcile_bindings(get_tool().code_index) if reconcile else None
@@ -337,34 +438,39 @@ async def memory_review(reconcile: bool = True, project: str | None = None) -> d
     return {"success": True, "reconcile": report, "count": len(queue), "queue": queue}
 
 
-@server.tool()
+@mcp_tool()
 async def memory_health(project: str | None = None) -> dict[str, Any]:
-    """Diagnose store health: layers, attribution, staleness, annotations, low strength and contradictions."""
-    return get_tool().memory.memory_health(project)
+    """Diagnose store health: layers, attribution, staleness, annotations, low strength and contradictions.
+
+    Also reports the embedding backend status (configured / reachable / model
+    present). An unreachable embedding service is the usual reason a store stays
+    empty, so the diagnosis names it instead of leaving it to be guessed.
+    """
+    tool = get_tool()
+    health = tool.memory.memory_health(project)
+    health["embedder"] = await tool.embedder_status()
+    return health
 
 
-@server.tool()
+@mcp_tool()
 async def memory_recall(query: str, goal: str | None = None, project: str | None = None) -> dict[str, Any]:
     """Active recall: hits, coverage gaps, contradictions and stale entries, not just matches."""
     return await get_tool().memory.recall(query, goal, project)
 
 
-@server.tool()
+@mcp_tool()
 async def handoff_export(project: str | None = None, since: str | None = None, author: str = "handoff") -> dict[str, Any]:
     """Export a compact memory delta for cross-session handoff, replacing Markdown chat logs."""
     return await get_tool().memory.handoff_export(project, since, author)
 
 
-@server.tool()
+@mcp_tool()
 async def handoff_import(delta: dict[str, Any], author: str, source: str = "handoff") -> dict[str, Any]:
     """Import a memory delta with content-hash deduplication and mandatory attribution."""
-    try:
-        return await get_tool().memory.handoff_import(delta, author, source)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return await get_tool().memory.handoff_import(delta, author, source)
 
 
-@server.tool()
+@mcp_tool()
 async def code_index_rebuild(
     project: str,
     mode: str = "full",
@@ -373,13 +479,10 @@ async def code_index_rebuild(
     force: bool = True,
 ) -> dict[str, Any]:
     """Targeted recomputation: full overwrite, chunks by ID/symbol, or files by name (no limit)."""
-    try:
-        return await get_tool().code_index.rebuild(project, mode, chunks, files, force)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return await get_tool().code_index.rebuild(project, mode, chunks, files, force)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_update(
     memory_id: int,
     title: str | None = None,
@@ -389,32 +492,29 @@ async def memory_update(
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Update a memory; recompute its embedding when the content changes."""
-    try:
-        return await get_tool().memory.update(
-            memory_id=memory_id,
-            title=title,
-            content=content,
-            project=project,
-            tags=tags,
-            metadata=metadata,
-        )
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return await get_tool().memory.update(
+        memory_id=memory_id,
+        title=title,
+        content=content,
+        project=project,
+        tags=tags,
+        metadata=metadata,
+    )
 
 
-@server.tool()
+@mcp_tool()
 async def memory_delete(memory_id: int) -> dict[str, Any]:
     """Delete one memory by ID."""
     return get_tool().memory.delete(memory_id)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_get(memory_id: int) -> dict[str, Any] | None:
     """Fetch the full detail of one memory by ID."""
     return get_tool().memory.get(memory_id)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_list(
     layer: str | list[str] | None = None,
     project: str | list[str] | None = None,
@@ -430,7 +530,7 @@ async def memory_list(
     )
 
 
-@server.tool()
+@mcp_tool()
 async def memory_dossier_get(project: str) -> dict[str, Any]:
     """Return all Layer P entries for a project at once, grouped by metadata.section with Markdown.
 
@@ -438,13 +538,10 @@ async def memory_dossier_get(project: str) -> dict[str, Any]:
     and current state when taking over a project; it does not depend on vector
     similarity. For similarity search use memory_search(layer='P', project=...).
     """
-    try:
-        return get_tool().memory.get_dossier(project)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return get_tool().memory.get_dossier(project)
 
 
-@server.tool(
+@mcp_tool(
     annotations=ToolAnnotations(
         readOnlyHint=True,
         destructiveHint=False,
@@ -481,7 +578,7 @@ async def memory_get_tail_context(
     )
 
 
-@server.tool()
+@mcp_tool()
 async def code_search(
     query: str,
     project: str | None = None,
@@ -516,7 +613,7 @@ async def code_search(
     )
 
 
-@server.tool()
+@mcp_tool()
 async def code_index_build(
     root: str,
     project: str | None = None,
@@ -529,43 +626,39 @@ async def code_index_build(
         project: project identifier, defaulting to the directory name.
         incremental: incremental update by default; False rebuilds the project index.
     """
-    try:
-        return await get_tool().build_code_index(
-            root=root,
-            project=project,
-            incremental=incremental,
-        )
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return await get_tool().build_code_index(
+        root=root,
+        project=project,
+        incremental=incremental,
+    )
 
 
-@server.tool()
+@mcp_tool()
 async def code_index_sync_files(
     project: str,
     paths: list[str],
 ) -> dict[str, Any]:
     """Synchronize only the listed files within a project; deleted files are removed from the index."""
-    try:
-        return await get_tool().code_index.sync_files(project=project, paths=paths)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return await get_tool().code_index.sync_files(project=project, paths=paths)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_vl_probe(image_a: str, image_b: str) -> dict[str, Any]:
     """Check whether the configured VL model truly encodes images via /api/embed."""
     tool = get_tool()
     if tool.vl is None:
-        return {"success": False, "error": "WAVECTOR_VL_EMBED_MODEL is not configured"}
-    try:
-        report = await tool.vl.probe_images(image_a, image_b)
-        report["success"] = True
-        return report
-    except (OSError, ValueError) as exc:
-        return {"success": False, "error": str(exc)}
+        return missing_config_payload(
+            "WAVECTOR_VL_EMBED_MODEL",
+            "Set WAVECTOR_VL_EMBED_MODEL to a vision-language embedding model served "
+            "by the Ollama endpoint (e.g. embeddinggemma-2:740m) and restart the MCP "
+            "client. Image search is optional: caption search keeps working without it.",
+        )
+    report = await tool.vl.probe_images(image_a, image_b)
+    report["success"] = True
+    return report
 
 
-@server.tool()
+@mcp_tool()
 async def memory_search_image(
     query: str,
     top_k: int = 5,
@@ -574,21 +667,23 @@ async def memory_search_image(
     """Search artifacts by image or text using the vision-language embedding model."""
     tool = get_tool()
     if tool.vl is None:
-        return {"success": False, "error": "WAVECTOR_VL_EMBED_MODEL is not configured"}
-    try:
-        from pathlib import Path
+        return missing_config_payload(
+            "WAVECTOR_VL_EMBED_MODEL",
+            "Set WAVECTOR_VL_EMBED_MODEL to a vision-language embedding model served "
+            "by the Ollama endpoint (e.g. embeddinggemma-2:740m) and restart the MCP "
+            "client. Image search is optional: caption search keeps working without it.",
+        )
+    from pathlib import Path
 
-        is_image = Path(query).is_file() and Path(query).suffix.lower() in {
-            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"
-        }
-        vec = await tool.vl.embed("" if is_image else query, query if is_image else None)
-        hits = tool.memory.search_vl_image(vec, top_k=top_k, namespace=namespace)
-        return {"success": True, "query_type": "image" if is_image else "text", "hits": hits}
-    except (OSError, ValueError) as exc:
-        return {"success": False, "error": str(exc)}
+    is_image = Path(query).is_file() and Path(query).suffix.lower() in {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"
+    }
+    vec = await tool.vl.embed("" if is_image else query, query if is_image else None)
+    hits = tool.memory.search_vl_image(vec, top_k=top_k, namespace=namespace)
+    return {"success": True, "query_type": "image" if is_image else "text", "hits": hits}
 
 
-@server.tool()
+@mcp_tool()
 async def memory_ingest(
     path: str,
     author: str,
@@ -596,13 +691,10 @@ async def memory_ingest(
     namespace: str = "default",
 ) -> dict[str, Any]:
     """Chunk a local document and write each chunk into layered memory."""
-    try:
-        return await ingest_file(get_tool().memory, path, author, project, namespace)
-    except (OSError, ValueError) as exc:
-        return {"success": False, "error": str(exc)}
+    return await ingest_file(get_tool().memory, path, author, project, namespace)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_attach(
     path: str,
     caption: str,
@@ -611,13 +703,10 @@ async def memory_attach(
     namespace: str = "default",
 ) -> dict[str, Any]:
     """Store a local file under data/artifacts and index its caption for retrieval."""
-    try:
-        return await get_tool().memory.attach(path, caption, author, project, namespace)
-    except (OSError, ValueError) as exc:
-        return {"success": False, "error": str(exc)}
+    return await get_tool().memory.attach(path, caption, author, project, namespace)
 
 
-@server.tool()
+@mcp_tool()
 async def memory_extract(
     text: str,
     author: str,
@@ -628,7 +717,12 @@ async def memory_extract(
     """Extract durable facts with a local chat model and store them as memories."""
     tool = get_tool()
     if not tool.config.chat_url:
-        return {"success": False, "error": "WAVECTOR_CHAT_URL is not configured"}
+        return missing_config_payload(
+            "WAVECTOR_CHAT_URL",
+            "Set WAVECTOR_CHAT_URL to the base URL of a local Ollama chat endpoint and "
+            "pull a small chat model (`ollama pull qwen2.5:3b`). Fact extraction is "
+            "optional: memories can be written without it.",
+        )
     chat = OllamaChat(
         tool.config.chat_url, tool.config.chat_model, tool.config.request_timeout
     )
@@ -640,19 +734,16 @@ async def memory_extract(
         await chat.aclose()
 
 
-@server.tool()
+@mcp_tool()
 async def eval_run(tasks_path: str, top_k: int = 5) -> dict[str, Any]:
     """Run a JSON task set and report Recall@K, MRR, latency and approximate tokens."""
-    try:
-        tasks = load_tasks(tasks_path)
-    except (OSError, ValueError) as exc:
-        return {"success": False, "error": str(exc)}
+    tasks = load_tasks(tasks_path)
     report = await run_eval(get_tool(), tasks, top_k=top_k)
     report["success"] = True
     return report
 
 
-@server.tool()
+@mcp_tool()
 async def code_replace(
     project: str,
     path: str,
@@ -662,22 +753,19 @@ async def code_replace(
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Hash-verified single-occurrence edit; dry-run by default. Ambiguity is refused."""
-    try:
-        return get_tool().code_index.safe_replace(
-            project, path, old, new, symbol, dry_run
-        )
-    except (OSError, ValueError) as exc:
-        return {"success": False, "error": str(exc)}
+    return get_tool().code_index.safe_replace(
+        project, path, old, new, symbol, dry_run
+    )
 
 
-@server.tool()
+@mcp_tool()
 async def code_find_references(project: str, path: str, symbol: str | None = None) -> dict[str, Any]:
     """List files that import the given file, using the lightweight import graph."""
     refs = get_tool().code_index.find_references(project, path, symbol)
     return {"success": True, "project": project, "path": path, "references": refs}
 
 
-@server.tool()
+@mcp_tool()
 async def code_impact(
     project: str,
     path: str,
@@ -688,25 +776,22 @@ async def code_impact(
     return get_tool().code_index.impact(project, path, symbol, depth)
 
 
-@server.tool()
+@mcp_tool()
 async def code_graph_stats(project: str | None = None) -> dict[str, Any]:
     """Show import-graph edge count and the most central files."""
     return get_tool().code_index.graph_stats(project)
 
 
-@server.tool()
+@mcp_tool()
 async def code_index_stats(project: str | None = None) -> dict[str, Any]:
     """Show index statistics globally or for one project."""
     return get_tool().code_index.stats(project=project)
 
 
-@server.tool()
+@mcp_tool()
 async def code_index_delete(project: str) -> dict[str, Any]:
     """Delete all index data for a project without touching source files on disk."""
-    try:
-        return get_tool().code_index.delete_project(project=project)
-    except ValueError as exc:
-        return {"success": False, "error": str(exc)}
+    return get_tool().code_index.delete_project(project=project)
 
 
 def main() -> None:
